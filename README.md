@@ -49,6 +49,11 @@ npm run rebuild    # recompile native/ after editing the C++ sources
 npm test           # run the deterministic test suite
 ```
 
+## Terminal status
+
+When context-controller asks how to compact a session, Pi reports the open
+selection dialog as `blocked` with `kind=question` via OSC 7501 (Pi 1.1+).
+
 ## First-run dialog
 
 When auto-compaction triggers, context-controller shows:

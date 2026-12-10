@@ -1,5 +1,4 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { spawn } from "node:child_process";
 import { normalize } from "../normalize";
 import {
 	buildSections,
@@ -10,22 +9,6 @@ import {
 } from "../native-bridge";
 import { loadConfig } from "../config";
 import { loadMessageIndices } from "../recall-shared";
-
-/** Fire a desktop notification so the user knows the dialog is waiting. */
-export function notifyUser(summary: string, body: string): void {
-	try {
-		const child = spawn("notify-send", [summary, body], {
-			detached: true,
-			stdio: "ignore",
-		});
-		// A missing binary reports ENOENT after spawn returns. Without an error
-		// listener, Node treats it as an uncaught exception and stops Pi.
-		child.on("error", () => {});
-		child.unref();
-	} catch {
-		/* notify-send not available — silently skip */
-	}
-}
 
 export const CC_COMPACT_INSTRUCTION = "__context_controller__";
 
@@ -177,10 +160,6 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI) => {
 
 		// Auto-compaction: ask user (unless skipConfirmation)
 		if (!config.skipConfirmation && ctx.hasUI) {
-			notifyUser(
-				"context-controller: compaction ready",
-				"Choose how to compact your session",
-			);
 			const choice = await ctx.ui.select(
 				"context-controller: Compact with algorithmic summary?",
 				[
