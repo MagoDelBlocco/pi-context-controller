@@ -1,18 +1,38 @@
-# context-controller — Deterministic Session Compaction
+# context-controller — Session Compaction for Pi
 
-No-LLM, deterministic session compaction for [pi](https://github.com/badlogic/pi-mono). Same input always produces byte-identical output.
+The extension preserves user instructions, recent exchanges and selected discoveries across long-running [Pi](https://github.com/badlogic/pi-mono) sessions.
 
 ## What it does
 
-When your session grows too large, context-controller replaces the default LLM-based compaction with a pure extraction pipeline:
-
-1. **Splits at the last user message** — keeps the recent tail verbatim, compacts only older history
+1. **Keeps recent exchanges verbatim** even when a worker receives only one instruction. The cut respects tool call and result pairs.
 2. **Extracts working state** — current user direction, explicit decisions and reasons, successful verification commands, next step, session goal, files & changes, commits, unresolved context, user preferences
 3. **Deduplicates goals** — character trigram Jaccard similarity merges near-duplicate goals into a single entry with a `(refined Nx)` suffix
 4. **Clusters error patterns** — normalizes error messages (strips file paths, line numbers, hex addresses, quoted values, bare digits) and deduplicates by normalized form with an `(occurred Nx)` suffix
 5. **Builds a brief transcript** — prose truncated to a word budget, tool calls collapsed to one-liners, errors kept, thinking dropped, repeats collapsed
 6. **Merges across compactions** — sticky sections dedup+cap, volatile sections (unresolved context) replaced fresh, union sections (files/commits) accumulate deduped
 7. **Provides a recall tool** — `recall` searches the raw, untouched session JSONL so nothing is ever truly lost
+
+### Long-running workers
+
+**User instructions.** Each compaction reads every earlier user message from the active branch and preserves its full text in order. This includes whitespace and line endings. Images are represented by placeholders. Messages still in the live tail remain there. User text is outside the history budget. Derived history shrinks if space is tight. If the user text and live tail alone exceed the usable context window, compaction is cancelled with a warning.
+
+**Working memory.** Pi’s `compaction.keepRecentTokens` sets the target (20,000 by default), capped at 35% of the window after reserved tokens. The extension respects Pi’s prepared cut when safe and keeps tool exchanges together. A single exchange may use up to 50% of the usable window. A larger exchange goes through the native extractor with no verbatim tail. Token counts are estimates, roughly four characters per token for text.
+
+**Historical memory.** The background model ranks short assistant passages by importance. It reviews earlier selections alongside new passages and retains only critical discoveries and information needed to continue. The extension accepts only numbered source passages, deduplicates them and enforces `historyTokens` in rank order. Selected excerpts can use up to 75% of the derived summary budget. Native sections and the brief transcript use the remaining space. The native extractor handles tool results as before and drops thinking. There is no additional tool for workers to call.
+
+### Background selection
+
+The selector always uses `rapture/rapture` for **additional billable requests**. If Rapture is unavailable, the extension skips the scan and continues compaction with saved selections and native extraction. Set `historyEnabled` to `false` to disable requests. An empty legacy `historyModel` setting migrates to disabled. Rapture receives the full user assignment and subsequent user messages on the active branch as context for ranking. Only assistant prose and non-redacted plaintext thinking passages are numbered and eligible for selection. All of these inputs may contain sensitive workspace information. Selected passages are stored verbatim in compaction details and can appear in the summary. Redacted blocks, signatures, tool arguments, tool results and image data are excluded. Eligible passages may quote those sources.
+
+In interactive Pi sessions, the footer shows **Memory review ongoing** while Rapture reviews passages. It clears when queued reviews finish, fail or are cancelled.
+
+Pi emits `turn_end` after each assistant response and tool batch, including multiple cycles under one user instruction. At that event the extension checks whether another **16,000 estimated conversation tokens** have accumulated. The count includes tool calls and results. Each interval ends at a message boundary and excess tokens count toward the next interval. Empty intervals skip inference. Only one request runs at a time per extension instance. New work queues behind it.
+
+Rapture receives the mission, existing memory and new excerpts. It returns an extractive update such as `{"remove":[1],"add":[3]}`. The two arrays use separate zero-based indices for existing memory and new excerpts. Empty arrays preserve everything. Invalid updates leave the last successful selection and review position intact. Each review can admit up to 1,500 estimated tokens within the 8,000-token default total. The model cannot insert free-form text.
+
+The 20,000-token default working window gives a nominal 4,000-token overlap. If the proposed cut would discard unreviewed passages, the extension requests a catch-up review and waits up to two seconds. If still behind, it extends the verbatim tail up to half the usable window while keeping tool exchanges intact. If a gap remains, it warns, records `reviewGap` in compaction details and falls back to native extraction for that region. Otherwise compaction does not wait.
+
+Each compaction saves the reviewed position, interval remainder and selected passages. Passages still in the live tail are displayed only after leaving it. A late review can affect a later compaction. Requests time out after 30 seconds. After failure, normal checks pause for 30 seconds and a compaction with a gap can retry sooner. A restart can repeat reviews completed after the last saved compaction.
 
 ### Working-state sections
 
@@ -70,7 +90,7 @@ When auto-compaction triggers, context-controller shows:
 └────────────────────────────────────────────────┘
 ```
 
-- **Yes — use context-controller** → compacts with the deterministic pipeline
+- **Yes — use context-controller** → uses the extension’s memory and native extraction
 - **Don't compact yet** → cancels compaction, context stays as-is
 - **Use LLM-based compaction** → falls through to Pi's default LLM compactor
 
@@ -84,6 +104,9 @@ Config file: `~/.pi/agent/context-controller-config.json` (auto-created with def
 
 | Key | Default | Description |
 |-----|---------|-------------|
+| `summaryTokens` | `12000` | Estimated cap for derived history, limited to 25% of usable context |
+| `historyTokens` | `8000` | Estimated token budget for selected discoveries |
+| `historyEnabled` | `true` | Enable background selection with `rapture/rapture` |
 | `overrideDefaultCompaction` | `true` | Handle all compactions (auto + `/compact`) |
 | `skipConfirmation` | `false` | Skip the 3-choice dialog on auto-compaction |
 | `truncateUserWords` | `256` | Max words for user prose in brief transcript |

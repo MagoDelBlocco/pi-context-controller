@@ -1,12 +1,12 @@
 {
   "name": "context-controller",
   "version": "0.1.0",
-  "description": "Deterministic session compaction for pi — no LLM calls, configurable caps, resolution-aware context",
+  "description": "Session compaction for Pi with bounded history and optional background evidence selection",
   "main": "index.ts",
   "scripts": {
     "install": "node-gyp rebuild -C native",
     "rebuild": "node-gyp rebuild -C native",
-    "test": "tsx test/context-controller.test.ts"
+    "test": "node --import tsx test/context-controller.test.ts && node --import tsx test/continuity.test.ts"
   },
   "keywords": [
     "pi-package",

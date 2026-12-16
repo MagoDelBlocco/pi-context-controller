@@ -1,22 +1,17 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { buildOwnCut, budget } from "../retention";
+import { composeMemory, memoryLimit } from "../memory";
+import { HistoryScanner } from "../history";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { normalize } from "../normalize";
 import {
 	buildSections,
 	formatSummary,
-	mergeSummaries,
-	wrapLongLines,
 	type SectionMetrics,
 } from "../native-bridge";
-import { loadConfig } from "../config";
+import { loadConfig, type ContextControllerConfig } from "../config";
 import { loadMessageIndices } from "../recall-shared";
 
 export const CC_COMPACT_INSTRUCTION = "__context_controller__";
-
-const RECALL_NOTE =
-	"Use `recall` to search for prior work, decisions, and context from before this summary. " +
-	"Do not redo work already completed.";
-
-const SEPARATOR = "\n\n---\n\n";
 
 /** Section headers emitted by formatSummary — used to filter out brief-transcript
  * headers (e.g. [user], [assistant], [tool_error]) when reporting details. */
@@ -47,83 +42,6 @@ const formatTokens = (n: number): string => {
 	return String(n);
 };
 
-interface EntryWithMessage {
-	entry: { id: string; type: string };
-	message: { role: string; content: unknown };
-}
-
-export type OwnCutCancelReason = "no_live_messages" | "too_few_live_messages";
-
-export type OwnCutResult =
-	| { ok: true; messages: any[]; messageEntryIds: string[]; firstKeptEntryId: string; compactAll: boolean }
-	| { ok: false; reason: OwnCutCancelReason };
-
-export function buildOwnCut(branchEntries: any[]): OwnCutResult {
-	let lastCompactionIdx = -1;
-	let lastKeptId: string | undefined;
-	for (let i = branchEntries.length - 1; i >= 0; i--) {
-		if (branchEntries[i].type === "compaction") {
-			lastCompactionIdx = i;
-			lastKeptId = branchEntries[i].firstKeptEntryId;
-			break;
-		}
-	}
-
-	const hasPriorCompaction = lastCompactionIdx >= 0;
-	const hasValidKeptId =
-		!!lastKeptId && branchEntries.some((e: any) => e.id === lastKeptId);
-	const orphanRecovery = hasPriorCompaction && !hasValidKeptId;
-
-	const liveMessages: EntryWithMessage[] = [];
-	if (orphanRecovery) {
-		for (let i = lastCompactionIdx + 1; i < branchEntries.length; i++) {
-			const e = branchEntries[i];
-			if (e.type === "compaction") continue;
-			if (e.type === "message" && e.message) {
-				liveMessages.push({ entry: e, message: e.message });
-			}
-		}
-	} else {
-		let foundKept = !lastKeptId;
-		for (const e of branchEntries) {
-			if (!foundKept && e.id === lastKeptId) foundKept = true;
-			if (!foundKept) continue;
-			if (e.type === "compaction") continue;
-			if (e.type === "message" && e.message) {
-				liveMessages.push({ entry: e, message: e.message });
-			}
-		}
-	}
-
-	if (liveMessages.length === 0)
-		return { ok: false, reason: "no_live_messages" };
-	if (liveMessages.length <= 2)
-		return { ok: false, reason: "too_few_live_messages" };
-
-	let cutIdx = liveMessages.length - 1;
-	while (cutIdx > 0 && liveMessages[cutIdx].message.role !== "user") {
-		cutIdx--;
-	}
-
-	if (cutIdx <= 0) {
-		return {
-			ok: true,
-			messages: liveMessages.map((e) => e.message),
-			messageEntryIds: liveMessages.map((e) => e.entry.id),
-			firstKeptEntryId: "",
-			compactAll: true,
-		};
-	}
-
-	return {
-		ok: true,
-		messages: liveMessages.slice(0, cutIdx).map((e) => e.message),
-		messageEntryIds: liveMessages.slice(0, cutIdx).map((e) => e.entry.id),
-		firstKeptEntryId: liveMessages[cutIdx].entry.id,
-		compactAll: false,
-	};
-}
-
 /**
  * Metrics recorded by the most recent compaction entry, if any.
  *
@@ -145,7 +63,17 @@ export function findPreviousMetrics(
 	return undefined;
 }
 
-export const registerBeforeCompactHook = (pi: ExtensionAPI) => {
+export const registerBeforeCompactHook = (pi: ExtensionAPI, scanner = new HistoryScanner()) => {
+	function options(config: ContextControllerConfig) {
+		return { debug: config.debug, chars: budget(config.historyTokens, 8000) * 4 };
+	}
+	pi.on("turn_end", (_event, ctx) => {
+		const config = loadConfig();
+		if (!config.historyEnabled) return scanner.reset();
+		void scanner.scan(ctx, options(config));
+	});
+	pi.on("session_shutdown", () => scanner.reset());
+
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { preparation, branchEntries, customInstructions } = event;
 		const config = loadConfig();
@@ -185,54 +113,37 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI) => {
 	async function runCompaction(
 		preparation: any,
 		branchEntries: any[],
-		ctx: any,
-		config: any,
+		ctx: ExtensionContext,
+		config: ContextControllerConfig,
 		isExplicit: boolean,
 	) {
-		const ownCut = buildOwnCut(branchEntries);
-		// Explicit === false: a truthiness check on !ownCut.ok does not narrow the
-		// discriminated union, which left ownCut.reason unaccessible here.
-		if (ownCut.ok === false) {
+		const { estimateTokens } = await import("@earendil-works/pi-coding-agent");
+		const available = memoryLimit(ctx, preparation);
+		const target = Math.min(budget(preparation.settings?.keepRecentTokens, 20000), available * .35);
+		let ownCut = buildOwnCut(branchEntries, preparation.firstKeptEntryId, target, available * .5, estimateTokens);
+		if (!ownCut) return { cancel: true };
+		const session = ctx.sessionManager.getSessionId();
+		if (!config.historyEnabled) scanner.reset();
+		let gap = config.historyEnabled && scanner.gap(session, branchEntries, ownCut.firstKeptEntryId);
+		if (gap) {
+			// Only wait if the proposed cut would discard eligible unreviewed work.
+			const review = scanner.scan(ctx, { ...options(config), branch: branchEntries, through: ownCut.messageEntryIds.at(-1) });
+			let timer: ReturnType<typeof setTimeout> | undefined;
 			try {
-				ctx?.ui?.notify?.(
-					`context-controller: Nothing to compact (${ownCut.reason})`,
-					"warning",
-				);
-			} catch {}
-			// An explicit /context-controller stops here. For automatic compaction, fall
-			// through to Pi's default compactor instead of cancelling, so the run resumes
-			// with a compacted context rather than an over-budget one.
-			return isExplicit ? { cancel: true } : undefined;
+				await Promise.race([review, new Promise(resolve => { timer = setTimeout(resolve, 2000); })]);
+			} finally {
+				clearTimeout(timer);
+			}
+			gap = scanner.gap(session, branchEntries, ownCut.firstKeptEntryId);
+			if (gap) {
+				const extended = buildOwnCut(branchEntries, gap, available * .5, available * .5, estimateTokens);
+				if (extended && extended.kept > ownCut.kept) ownCut = extended;
+				gap = scanner.gap(session, branchEntries, ownCut.firstKeptEntryId);
+			}
 		}
-
-		const agentMessages = ownCut.messages;
-		const firstKeptEntryId = ownCut.firstKeptEntryId;
-
-		const keptIdx = branchEntries.findIndex(
-			(e: any) => e.id === firstKeptEntryId,
-		);
-		const keptEntries =
-			keptIdx >= 0
-				? branchEntries.slice(keptIdx).filter((e: any) => e.type === "message")
-				: [];
-		const keptChars = keptEntries.reduce((sum: number, e: any) => {
-			const c = e.message?.content;
-			if (typeof c === "string") return sum + c.length;
-			if (Array.isArray(c))
-				return (
-					sum +
-					c.reduce((s: number, p: any) => {
-						if (p.text) return s + p.text.length;
-						return s;
-					}, 0)
-				);
-			return sum;
-		}, 0);
-		lastStats = {
-			summarized: agentMessages.length,
-			kept: keptEntries.length,
-			keptTokensEst: Math.round(keptChars / 4),
-		};
+		const reviewCursor = config.historyEnabled ? scanner.position(session, branchEntries) : undefined;
+		const { messages: agentMessages, firstKeptEntryId, kept, keptTokensEst } = ownCut;
+		lastStats = { summarized: agentMessages.length, kept, keptTokensEst };
 
 		const sessionFile = ctx.sessionManager.getSessionFile();
 		let messageIndices = new Map<string, number>();
@@ -254,26 +165,33 @@ export const registerBeforeCompactHook = (pi: ExtensionAPI) => {
 		const sectionsJson = JSON.stringify(sections);
 		const fresh = formatSummary(sectionsJson);
 
-		const prev = preparation.previousSummary
-			? preparation.previousSummary
-					.replace(/(\s*---)?\s*Use `recall` to search[\s\S]*$/, "")
-					.trim()
-			: undefined;
-		const merged = prev ? mergeSummaries(prev, fresh, config) : fresh;
+		const maxChars = Math.floor(4 * Math.min(budget(config.summaryTokens, 12000), available * .25));
+		const { summary, nativeSummary, evidence } = composeMemory(
+			branchEntries, firstKeptEntryId, preparation.previousSummary, fresh,
+			config, maxChars, config.historyEnabled ? scanner.snapshot(ctx.sessionManager.getSessionId()) : undefined,
+			messageIndices, Math.floor((available - keptTokensEst) * 4) - 8,
+		);
 
-		const summary = merged + SEPARATOR + RECALL_NOTE;
-
+		if (Math.ceil(summary.length / 4) + keptTokensEst >= available) {
+			ctx.ui?.notify?.("context-controller: verbatim user history and recent messages exceed the usable context window. Compaction cancelled.", "error");
+			return { cancel: true };
+		}
+		if (gap) ctx.ui?.notify?.("context-controller: some pending work exceeded the verbatim limit. Using native extraction while review remains pending.", "warning");
 		lastCompactWasCc = isExplicit;
 
 		return {
 			compaction: {
-				summary: wrapLongLines(summary, 120),
+				summary,
 				firstKeptEntryId,
 				tokensBefore: preparation.tokensBefore,
 				details: {
 					compactor: "context-controller",
-					version: 1,
-					sections: [...summary.matchAll(/^\[(.+?)\]/gm)]
+					version: 4,
+					reviewCursor,
+					reviewGap: Boolean(gap),
+					nativeSummary,
+					evidence,
+					sections: [...nativeSummary.matchAll(/^\[(.+?)\]/gm)]
 							.map((m) => m[1])
 							.filter((name) => SECTION_TITLES.has(name)),
 					sourceMessageCount: agentMessages.length,

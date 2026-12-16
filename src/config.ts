@@ -14,6 +14,9 @@ const settingsPath = (): string =>
 		: SETTINGS_PATH_DEFAULT;
 
 export interface ContextControllerConfig {
+	summaryTokens: number;
+	historyTokens: number;
+	historyEnabled: boolean;
 	overrideDefaultCompaction: boolean;
 	/** Skip the confirmation dialog on auto-compaction (after first explicit choice). */
 	skipConfirmation: boolean;
@@ -40,6 +43,9 @@ export interface ContextControllerConfig {
 }
 
 export const DEFAULT_CONFIG: ContextControllerConfig = {
+	summaryTokens: 12000,
+	historyTokens: 8000,
+	historyEnabled: true,
 	overrideDefaultCompaction: true,
 	skipConfirmation: false,
 	debug: false,
@@ -75,7 +81,7 @@ const readJson = (path: string): Record<string, unknown> | null => {
 export function loadConfig(): ContextControllerConfig {
 	const parsed = readJson(settingsPath());
 	if (!parsed || typeof parsed !== "object") return { ...DEFAULT_CONFIG };
-	return { ...DEFAULT_CONFIG, ...(parsed as Partial<ContextControllerConfig>) };
+	return { ...DEFAULT_CONFIG, historyEnabled: parsed.historyModel !== "", ...(parsed as Partial<ContextControllerConfig>) };
 }
 
 export function scaffoldConfig(): void {
@@ -91,6 +97,12 @@ export function scaffoldConfig(): void {
 		if (!parsed || typeof parsed !== "object") return;
 		let changed = false;
 		const next: Record<string, unknown> = { ...parsed };
+		// Preserve the old opt-out when migrating to the fixed selector.
+		if ("historyModel" in next) {
+			next.historyEnabled ??= next.historyModel !== "";
+			delete next.historyModel;
+			changed = true;
+		}
 		for (const [key, value] of Object.entries(DEFAULT_CONFIG)) {
 			if (!(key in next)) {
 				next[key] = value;

@@ -35,7 +35,7 @@ const activeBranchIds = (entries: SessionEntry[]): Set<string> => {
 		if (entry.type !== "session") byId.set(entry.id, entry);
 	}
 	const ids = new Set<string>();
-	let current = entries[entries.length - 1];
+	let current: SessionEntry | undefined = entries[entries.length - 1];
 	while (current && current.type !== "session") {
 		ids.add(current.id);
 		current = current.parentId ? byId.get(current.parentId) : undefined;
